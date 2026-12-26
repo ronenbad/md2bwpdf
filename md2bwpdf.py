@@ -17,7 +17,8 @@ if sys.platform == "win32":
 else:
     winreg = None
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
+_EDGE_LOCK = threading.Lock()
 
 
 STRICT_BW_BIDI_CSS = """
@@ -275,58 +276,111 @@ def _build_full_html(
 </html>"""
 
 
-def _render_html_to_pdf(edge_exe: str, full_html: str, output_pdf: Path, retries: int = 1) -> tuple[bool, str]:
-    """Render HTML to PDF using an isolated headless Edge profile with cold-start flush wait and retry."""
+def _get_persistent_edge_profile() -> Path | None:
+    """Return a reusable per-user Edge profile dir to avoid repeated first-run overhead."""
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if not local_app_data:
+        return None
+    profile_dir = Path(local_app_data) / "md2bwpdf" / "edge_profile"
+    try:
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        return profile_dir
+    except OSError:
+        return None
+
+
+def _log_edge_failure(details: str) -> None:
+    """Best-effort diagnostic log for rare headless Edge failures."""
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if not local_app_data:
+        return
+    try:
+        log_path = Path(local_app_data) / "md2bwpdf" / "error.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(f"[{ts}] v{__version__} {details}\n")
+    except OSError:
+        pass
+
+
+def _render_html_to_pdf(edge_exe: str, full_html: str, output_pdf: Path, retries: int = 2) -> tuple[bool, str]:
+    """
+    Render HTML to PDF via a serialized headless Edge subprocess.
+    - Writes to a temp PDF first, then replaces output_pdf so locked files give a clear error.
+    - Retries with backoff (falling back from --headless=new to --headless on the last retry).
+    """
     last_err = ""
-    for attempt in range(retries + 1):
-        with tempfile.TemporaryDirectory(prefix="md2bwpdf_", ignore_cleanup_errors=True) as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            temp_html = tmp_path / "document.html"
-            temp_html.write_text(full_html, encoding="utf-8")
-            edge_profile = tmp_path / "edge_profile"
-            edge_profile.mkdir(exist_ok=True)
+    last_rc: int | None = None
+    persistent_profile = _get_persistent_edge_profile()
 
-            cmd = [
-                edge_exe,
-                "--headless=new",
-                "--disable-gpu",
-                "--no-pdf-header-footer",
-                "--no-first-run",
-                "--disable-extensions",
-                "--disable-sync",
-                "--disable-background-networking",
-                "--disable-default-apps",
-                "--disable-features=msEdgeFirstRunExperience",
-                f"--user-data-dir={edge_profile}",
-                f"--print-to-pdf={output_pdf}",
-                temp_html.as_uri(),
-            ]
+    with _EDGE_LOCK:
+        for attempt in range(retries + 1):
+            headless_flag = "--headless=new" if attempt < retries or retries == 0 else "--headless"
+            with tempfile.TemporaryDirectory(prefix="md2bwpdf_", ignore_cleanup_errors=True) as tmp_dir:
+                tmp_path = Path(tmp_dir)
+                temp_html = tmp_path / "document.html"
+                temp_html.write_text(full_html, encoding="utf-8")
+                temp_pdf = tmp_path / "output.pdf"
 
-            run_kwargs: dict[str, object] = {"capture_output": True, "text": True}
-            if sys.platform == "win32":
-                run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+                if persistent_profile is not None and attempt == 0:
+                    edge_profile = persistent_profile
+                else:
+                    edge_profile = tmp_path / "edge_profile"
+                    edge_profile.mkdir(exist_ok=True)
 
-            result = subprocess.run(cmd, **run_kwargs)  # type: ignore[arg-type]
-            last_err = (result.stderr or result.stdout or "").strip()
-            if result.returncode != 0:
-                if attempt < retries:
-                    time.sleep(0.3)
-                    continue
-                msg = f"Error: Edge failed to generate PDF (exit {result.returncode})."
-                if last_err:
-                    msg = f"{msg}\n{last_err}"
-                return False, msg
+                cmd = [
+                    edge_exe,
+                    headless_flag,
+                    "--disable-gpu",
+                    "--no-pdf-header-footer",
+                    "--no-first-run",
+                    "--disable-extensions",
+                    "--disable-sync",
+                    "--disable-background-networking",
+                    "--disable-default-apps",
+                    "--disable-features=msEdgeFirstRunExperience",
+                    f"--user-data-dir={edge_profile}",
+                    f"--print-to-pdf={temp_pdf}",
+                    temp_html.as_uri(),
+                ]
 
-        # Wait briefly in case Edge exits slightly before flushing the PDF on cold start / AV scan.
-        for _ in range(10):
-            if output_pdf.exists() and output_pdf.stat().st_size > 0:
-                return True, ""
-            time.sleep(0.15)
+                run_kwargs: dict[str, object] = {"capture_output": True, "text": True}
+                if sys.platform == "win32":
+                    run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
 
-        if attempt < retries:
-            time.sleep(0.3)
+                result = subprocess.run(cmd, **run_kwargs)  # type: ignore[arg-type]
+                last_rc = result.returncode
+                last_err = (result.stderr or result.stdout or "").strip()
+
+                if result.returncode == 0:
+                    # Wait briefly in case Edge exits slightly before flushing the PDF.
+                    for _ in range(14):
+                        if temp_pdf.exists() and temp_pdf.stat().st_size > 0:
+                            try:
+                                output_pdf.parent.mkdir(parents=True, exist_ok=True)
+                                shutil.copy2(temp_pdf, output_pdf)
+                                return True, ""
+                            except PermissionError:
+                                return (
+                                    False,
+                                    f"Error: Could not overwrite {output_pdf}.\n"
+                                    "Close the PDF in your viewer and try again.",
+                                )
+                            except OSError as exc:
+                                return False, f"Error: Could not save PDF to {output_pdf}: {exc}"
+                        time.sleep(0.15)
+
+            _log_edge_failure(
+                f"attempt={attempt + 1}/{retries + 1} flag={headless_flag} "
+                f"rc={last_rc} out={output_pdf} err={last_err!r}"
+            )
+            if attempt < retries:
+                time.sleep(0.35 * (attempt + 1))
 
     msg = f"Error: Edge exited successfully but PDF was not created: {output_pdf}"
+    if last_rc not in (None, 0):
+        msg = f"Error: Edge failed to generate PDF (exit {last_rc})."
     if last_err:
         msg = f"{msg}\n{last_err}"
     return False, msg
@@ -361,7 +415,7 @@ def _estimate_page_count(
         )
         with tempfile.TemporaryDirectory(prefix="md2bwpdf_probe_", ignore_cleanup_errors=True) as tmp_dir:
             probe_pdf = Path(tmp_dir) / "probe.pdf"
-            ok, _ = _render_html_to_pdf(edge_exe, full_html, probe_pdf)
+            ok, _ = _render_html_to_pdf(edge_exe, full_html, probe_pdf, retries=0)
             if not ok:
                 return None
             return _count_pdf_pages(probe_pdf)
