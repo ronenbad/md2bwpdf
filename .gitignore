@@ -1,0 +1,23 @@
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Build & packaging outputs
+build/
+dist/
+*.spec
+
+# Temporary & generated files
+*.temp.*
+*.pdf
+*.log
+
+# IDE settings
+.idea/
+.vscode/

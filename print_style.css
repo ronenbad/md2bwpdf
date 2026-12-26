@@ -1,0 +1,34 @@
+.page-break {
+    break-before: page;
+    page-break-before: always;
+    display: block;
+    height: 0;
+}
+
+/* Optional section-level landscape page (uses @page landscape defined in md2bwpdf.py) */
+.landscape {
+    page: landscape;
+    break-before: page;
+    break-after: page;
+}
+
+/* Optional high-contrast binary threshold for scanned documents only */
+img.bw-threshold {
+    filter: grayscale(100%) contrast(10000%);
+}
+
+/* Optional tighter table styling for dense reports (scales with --font-size) */
+table.compact-table {
+    font-size: 0.82em;
+    line-height: 1.3;
+}
+
+table.compact-table th,
+table.compact-table td {
+    padding: 0.35em 0.6em;
+}
+
+/* Optional column helper to prevent wrapping on short IDs/badges/codes */
+.col-nowrap {
+    white-space: nowrap;
+}
