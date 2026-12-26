@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unicodedata
 from pathlib import Path
 import markdown
@@ -16,7 +17,7 @@ if sys.platform == "win32":
 else:
     winreg = None
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 
 
 STRICT_BW_BIDI_CSS = """
@@ -274,44 +275,61 @@ def _build_full_html(
 </html>"""
 
 
-def _render_html_to_pdf(edge_exe: str, full_html: str, output_pdf: Path) -> tuple[bool, str]:
-    """Render HTML to PDF using an isolated headless Edge profile. Returns (ok, error_message)."""
-    with tempfile.TemporaryDirectory(prefix="md2bwpdf_", ignore_cleanup_errors=True) as tmp_dir:
-        tmp_path = Path(tmp_dir)
-        temp_html = tmp_path / "document.html"
-        temp_html.write_text(full_html, encoding="utf-8")
-        edge_profile = tmp_path / "edge_profile"
-        edge_profile.mkdir(exist_ok=True)
+def _render_html_to_pdf(edge_exe: str, full_html: str, output_pdf: Path, retries: int = 1) -> tuple[bool, str]:
+    """Render HTML to PDF using an isolated headless Edge profile with cold-start flush wait and retry."""
+    last_err = ""
+    for attempt in range(retries + 1):
+        with tempfile.TemporaryDirectory(prefix="md2bwpdf_", ignore_cleanup_errors=True) as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            temp_html = tmp_path / "document.html"
+            temp_html.write_text(full_html, encoding="utf-8")
+            edge_profile = tmp_path / "edge_profile"
+            edge_profile.mkdir(exist_ok=True)
 
-        cmd = [
-            edge_exe,
-            "--headless",
-            "--disable-gpu",
-            "--no-pdf-header-footer",
-            f"--user-data-dir={edge_profile}",
-            f"--print-to-pdf={output_pdf}",
-            temp_html.as_uri(),
-        ]
+            cmd = [
+                edge_exe,
+                "--headless=new",
+                "--disable-gpu",
+                "--no-pdf-header-footer",
+                "--no-first-run",
+                "--disable-extensions",
+                "--disable-sync",
+                "--disable-background-networking",
+                "--disable-default-apps",
+                "--disable-features=msEdgeFirstRunExperience",
+                f"--user-data-dir={edge_profile}",
+                f"--print-to-pdf={output_pdf}",
+                temp_html.as_uri(),
+            ]
 
-        run_kwargs: dict[str, object] = {"capture_output": True, "text": True}
-        if sys.platform == "win32":
-            run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            run_kwargs: dict[str, object] = {"capture_output": True, "text": True}
+            if sys.platform == "win32":
+                run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
 
-        result = subprocess.run(cmd, **run_kwargs)  # type: ignore[arg-type]
-        err = (result.stderr or result.stdout or "").strip()
-        if result.returncode != 0:
-            msg = f"Error: Edge failed to generate PDF (exit {result.returncode})."
-            if err:
-                msg = f"{msg}\n{err}"
-            return False, msg
+            result = subprocess.run(cmd, **run_kwargs)  # type: ignore[arg-type]
+            last_err = (result.stderr or result.stdout or "").strip()
+            if result.returncode != 0:
+                if attempt < retries:
+                    time.sleep(0.3)
+                    continue
+                msg = f"Error: Edge failed to generate PDF (exit {result.returncode})."
+                if last_err:
+                    msg = f"{msg}\n{last_err}"
+                return False, msg
 
-    if not output_pdf.exists():
-        msg = f"Error: Edge exited successfully but PDF was not created: {output_pdf}"
-        if err:
-            msg = f"{msg}\n{err}"
-        return False, msg
+        # Wait briefly in case Edge exits slightly before flushing the PDF on cold start / AV scan.
+        for _ in range(10):
+            if output_pdf.exists() and output_pdf.stat().st_size > 0:
+                return True, ""
+            time.sleep(0.15)
 
-    return True, ""
+        if attempt < retries:
+            time.sleep(0.3)
+
+    msg = f"Error: Edge exited successfully but PDF was not created: {output_pdf}"
+    if last_err:
+        msg = f"{msg}\n{last_err}"
+    return False, msg
 
 
 def _estimate_page_count(
