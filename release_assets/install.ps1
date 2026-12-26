@@ -13,6 +13,7 @@ New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 
 try {
     Copy-Item $sourceExe $exePath -Force
+    Unblock-File $exePath -ErrorAction SilentlyContinue
 } catch {
     throw "Could not overwrite $exePath. Close any open md2bwpdf dialog/window and try again."
 }

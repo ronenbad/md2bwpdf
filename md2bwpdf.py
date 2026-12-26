@@ -16,7 +16,7 @@ if sys.platform == "win32":
 else:
     winreg = None
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 
 STRICT_BW_BIDI_CSS = """

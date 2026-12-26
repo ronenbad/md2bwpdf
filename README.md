@@ -18,15 +18,17 @@ Convert Markdown (`.md` / `.markdown`) files to pure black-and-white, print-read
 ### From Release ZIP (recommended)
 
 1. Download **`md2bwpdf-windows-x64.zip`** from the [Releases](https://github.com/ronenbad/md2bwpdf/releases) page and extract it.
-2. Run:
+2. Double-click **`install.cmd`** (or run from PowerShell):
 
 ```powershell
 # Install to %LOCALAPPDATA%\Programs\md2bwpdf\ and register "Open with"
-.\install.ps1
+.\install.cmd
 
 # Remove "Open with" registration and delete the installed folder
-.\uninstall.ps1
+.\uninstall.cmd
 ```
+
+*(If running `.\install.ps1` directly on a downloaded ZIP, run `Unblock-File .\install.ps1, .\uninstall.ps1, .\md2bwpdf.exe` first.)*
 
 This does **not** change your default `.md` app.
 
